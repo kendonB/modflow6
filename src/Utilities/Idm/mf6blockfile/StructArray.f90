@@ -19,7 +19,8 @@ module StructArrayModule
   use TimeSeriesManagerModule, only: TimeSeriesManagerType, &
                                      read_value_or_time_series, &
                                      read_value_or_time_series_adv, &
-                                     remove_existing_link
+                                     remove_existing_link, &
+                                     var_timeseries
   use TimeSeriesLinkModule, only: TimeSeriesLinkType
   use InputDefinitionModule, only: InputParamDefinitionType
   use MemoryManagerModule, only: mem_allocate, mem_reallocate, mem_setptr
@@ -1486,28 +1487,31 @@ contains
     end if
   end subroutine ts_update
 
-  !> @brief Shared dedup-aware TS resolution for one PERIOD-block column:
-  !! TS-linked rows resolve via their preserved token, remaining literal
-  !! rows via remove_existing_link, then clear(). naux=1 (via both rank
-  !! remaps in ts_update_indexed) covers the single-column BND case.
+  !> @brief Apply time series and literals from one PERIOD-block column.
+  !! Resolve time-series tokens first. When copying a literal from @p raw2d
+  !! to the permanent array @p featarr2d, search for a link to remove only
+  !! if the field has active links. DNODATA leaves the value and link untouched.
+  !! Clear the stored tokens after processing the column. For a BND column,
+  !! ts_update_indexed passes a single field using rank-remapped arrays.
   !<
   subroutine ts_update_dedup(this, icol, tsmanager, subcomp_name, iprpak, &
                              nrows, addr_map, category, names, featarr2d, &
                              raw2d)
-    class(StructArrayType), intent(inout) :: this
-    integer(I4B), intent(in) :: icol
-    type(TimeSeriesManagerType), pointer, intent(inout) :: tsmanager
-    character(len=*), intent(in) :: subcomp_name
+    class(StructArrayType), intent(inout) :: this !< this instance
+    integer(I4B), intent(in) :: icol !< source column in the block
+    type(TimeSeriesManagerType), pointer, intent(inout) :: tsmanager !< link manager
+    character(len=*), intent(in) :: subcomp_name !< package name used for link lookup
     character(len=*), intent(in) :: category !< 'AUX' or 'BND'
-    integer(I4B), intent(in) :: iprpak
+    integer(I4B), intent(in) :: iprpak !< flag for printing interpolated values
     integer(I4B), intent(in) :: nrows !< rows read this period
     integer(I4B), dimension(:), intent(in) :: addr_map !< PERIOD row -> feature index
-    character(len=LENVARNAME), dimension(:), intent(in) :: names !< size naux
-    real(DP), dimension(:, :), pointer, intent(in) :: featarr2d !< (naux, nfeatures) permanent target
-    real(DP), dimension(:, :), pointer, intent(in) :: raw2d !< (naux, nrows) raw column source
+    character(len=LENVARNAME), dimension(:), intent(in) :: names !< field names
+    real(DP), dimension(:, :), pointer, intent(in) :: featarr2d !< (field, feature)
+    real(DP), dimension(:, :), pointer, intent(in) :: raw2d !< (field, block row)
     type(TSStringLocType), pointer :: ts_strloc
     real(DP), pointer :: bndElem
     logical(LGP) :: found
+    logical(LGP), dimension(size(names)) :: has_link
     integer(I4B) :: n, j, k, nts, i, naux
     logical(LGP), dimension(:, :), allocatable :: handled2
 
@@ -1528,6 +1532,11 @@ contains
       handled2(ts_strloc%col, ts_strloc%row) = .true.
     end do
 
+    do j = 1, naux
+      has_link(j) = var_timeseries(tsmanager, subcomp_name, trim(names(j)), &
+                                   category)
+    end do
+
     ! literal rows: clear any stale link, then assign; DNODATA means
     ! unset this row -- leave the value and any link untouched
     do n = 1, nrows
@@ -1536,8 +1545,10 @@ contains
       do j = 1, naux
         if (handled2(j, n)) cycle
         if (raw2d(j, n) == DNODATA) cycle
-        found = remove_existing_link(tsmanager, i, j, subcomp_name, &
-                                     category, trim(names(j)))
+        if (has_link(j)) then
+          found = remove_existing_link(tsmanager, i, j, subcomp_name, &
+                                       category, trim(names(j)))
+        end if
         featarr2d(j, i) = raw2d(j, n)
       end do
     end do

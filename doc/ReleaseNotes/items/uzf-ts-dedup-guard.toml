@@ -1,0 +1,3 @@
+section = "fixes"
+subsection = "advanced"
+description = "Reading stress period data for packages such as UZF is faster when some fields use time series and others use numeric values. For fields with no active time series, MODFLOW now skips the search for an old time-series link on each row. Simulation results are unchanged."
