@@ -1,0 +1,3 @@
+section = "fixes"
+subsection = "basic"
+description = "Packages with many time-series entries start a new stress period faster when a PERIOD block replaces those entries. Results are unchanged."

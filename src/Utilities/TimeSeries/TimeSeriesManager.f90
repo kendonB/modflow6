@@ -1,6 +1,6 @@
 module TimeSeriesManagerModule
 
-  use KindModule, only: DP, I4B
+  use KindModule, only: DP, I4B, LGP
   use ConstantsModule, only: DZERO, LENPACKAGENAME, MAXCHARLEN, &
                              LINELENGTH, LENTIMESERIESNAME
   use HashTableModule, only: HashTableType, hash_table_cr, &
@@ -325,13 +325,11 @@ contains
     deallocate (this%tsfiles)
   end subroutine tsmgr_da
 
-  !> @brief Call this when a new BEGIN PERIOD block is read for a new stress
-  !! period
-  !<
+  !> @brief Clear time-series links for @p pkgName when a new PERIOD block is read.
   subroutine Reset(this, pkgName)
     ! -- dummy
-    class(TimeSeriesManagerType) :: this
-    character(len=*), intent(in) :: pkgName
+    class(TimeSeriesManagerType) :: this !< Manager holding the package links.
+    character(len=*), intent(in) :: pkgName !< Package reading the PERIOD block.
     ! -- local
     integer(I4B) :: i, nlinks
     type(TimeSeriesLinkType), pointer :: tslink
@@ -354,25 +352,53 @@ contains
     end do
     !
     ! Remove links belonging to calling package
-    nlinks = this%boundTsLinks%Count()
-    do i = nlinks, 1, -1
-      tslink => GetTimeSeriesLinkFromList(this%boundTsLinks, i)
-      if (associated(tslink)) then
-        if (tslink%PackageName == pkgName) then
-          call this%boundTsLinks%RemoveNode(i, .true.)
-        end if
-      end if
-    end do
-    nlinks = this%auxvarTsLinks%Count()
-    do i = nlinks, 1, -1
-      tslink => GetTimeSeriesLinkFromList(this%auxvarTsLinks, i)
-      if (associated(tslink)) then
-        if (tslink%PackageName == pkgName) then
-          call this%auxvarTsLinks%RemoveNode(i, .true.)
-        end if
-      end if
-    end do
+    call remove_package_links(this%boundTsLinks, pkgName)
+    call remove_package_links(this%auxvarTsLinks, pkgName)
   end subroutine Reset
+
+  !> @brief Remove time-series links for @p pkgName in reverse list order.
+  !! @details Walking node pointers avoids searching from the head each time
+  !! a removal resets the list cursor.
+  subroutine remove_package_links(links, pkgName)
+    use ListNodeModule, only: ListNodeType
+
+    type(ListType), intent(inout) :: links !< List of time-series links to search.
+    character(len=*), intent(in) :: pkgName !< Package whose links are removed.
+
+    type(ListNodeType), pointer :: node
+    type(ListNodeType), pointer :: previous
+    class(*), pointer :: obj
+    logical(LGP) :: match
+
+    ! Locate the last node once, retaining the existing removal order.
+    node => links%firstNode
+    if (.not. associated(node)) return
+    do while (associated(node%nextNode))
+      node => node%nextNode
+    end do
+
+    do while (associated(node))
+      previous => node%prevNode
+      ! Keep the cursor at the first node if it survives.
+      ! Removing the first node resets the cursor.
+      if (.not. associated(previous)) then
+        obj => links%GetItem(1)
+      else
+        obj => node%GetItem()
+      end if
+      match = .false.
+      if (associated(obj)) then
+        select type (tslink => obj)
+        type is (TimeSeriesLinkType)
+          match = (tslink%PackageName == pkgName)
+        end select
+      end if
+      if (match) then
+        call links%RemoveNode(node, .true.)
+      end if
+      node => previous
+    end do
+  end subroutine remove_package_links
 
   !> @brief Make link
   !<
