@@ -244,6 +244,8 @@ contains
       else if (this%ixt3d > 0) then
         call this%xt3d%xt3d_fcpc(this%dis%nodes, .false.)
       end if
+    else if (this%ixt3d > 0) then
+      this%xt3d%faces_saved = .false.
     end if
   end subroutine dsp_ad
 

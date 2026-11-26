@@ -1,0 +1,3 @@
+section = "fixes"
+subsection = "internal"
+description = "XT3D can reuse coefficients for flow across cell faces during Newton iterations and when calculating dispersive fluxes in groundwater transport models. This reduces computation time. Results are unchanged."

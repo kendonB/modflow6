@@ -1,17 +1,24 @@
 module Xt3dModule
 
-  use KindModule, only: DP, I4B
+  use KindModule, only: DP, I4B, LGP
   use ConstantsModule, only: DZERO, DHALF, DONE, LENMEMPATH
   use BaseDisModule, only: DisBaseType
   use MemoryHelperModule, only: create_mem_path
+  use MemoryManagerModule, only: mem_allocate
   use MatrixBaseModule
   implicit none
 
+  private :: LGP, mem_allocate
   public Xt3dType
   public :: xt3d_cr
 
+  ! BMI clients can change coefficient inputs through retained writable pointers.
+  logical(LGP), public :: xt3d_cache_enabled = .true.
+
   type Xt3dType
 
+    real(DP), dimension(:, :), pointer, contiguous :: facecoef => null() !< one column of flux coefficients per face
+    logical(LGP) :: faces_saved = .false. !< coefficients saved for Newton unit areas or GWT dispersive areas
     character(len=LENMEMPATH) :: memoryPath !< location in memory manager for storing package variables
     integer(I4B), pointer :: inunit => null() !< unit number from where xt3d was read
     integer(I4B), pointer :: iout => null() !< unit number for output
@@ -65,6 +72,9 @@ module Xt3dModule
     procedure :: xt3d_da
     procedure, private :: allocate_scalars
     procedure, private :: allocate_arrays
+    procedure, private :: prepare_face_cache
+    procedure, private :: save_face
+    procedure, private :: read_face
     procedure, private :: xt3d_load
     procedure, private :: xt3d_load_inbr
     procedure, private :: xt3d_indices
@@ -124,7 +134,6 @@ contains
   subroutine xt3d_ac(this, moffset, sparse)
     ! -- modules
     use SparseModule, only: sparsematrix
-    use MemoryManagerModule, only: mem_allocate
     ! -- dummy
     class(Xt3dType) :: this
     integer(I4B), intent(in) :: moffset
@@ -189,8 +198,6 @@ contains
   !> @brief Map connections and construct iax, jax, and idxglox
   !<
   subroutine xt3d_mc(this, moffset, matrix_sln)
-    ! -- modules
-    use MemoryManagerModule, only: mem_allocate
     ! -- dummy
     class(Xt3dType) :: this
     integer(I4B), intent(in) :: moffset
@@ -367,7 +374,63 @@ contains
       call this%xt3d_fcpc(this%dis%nodes, .true.)
   end subroutine xt3d_ar
 
-  !> @brief Formulate
+  !> @brief Reserve one column per undirected face when caching is permitted.
+  !!
+  !! Check activity only for grid cells. Stress packages can append equations
+  !! with their own activity flags. When @p require_unmasked is true, all
+  !! connections must be unmasked so that every face has saved coefficients.
+  !<
+  logical(LGP) function prepare_face_cache(this, require_unmasked) result(ready)
+    class(Xt3dType) :: this !< this instance
+    logical(LGP), intent(in) :: require_unmasked !< require every connection to be unmasked
+    integer(I4B), parameter :: max_cached_nbr = 32
+    integer(I4B), parameter :: max_values = 32 * 1024 * 1024 ! 256 MiB
+    integer(I4B) :: width
+
+    ready = .false.
+    if (.not. xt3d_cache_enabled) return
+    if (this%nbrmax > max_cached_nbr) return
+    width = 1 + 2 * this%nbrmax
+    if (this%dis%con%njas > max_values / width) return
+    if (any(this%ibound(:this%dis%nodes) == 0)) return
+    if (require_unmasked .and. any(this%dis%con%mask == 0)) return
+    if (.not. associated(this%facecoef)) then
+      call mem_allocate(this%facecoef, width, this%dis%con%njas, 'FACECOEF', &
+                        this%memoryPath)
+    end if
+    ready = .true.
+  end function prepare_face_cache
+
+  !> @brief Store the primary and both sets of neighbor coefficients for a face.
+  !<
+  subroutine save_face(this, face, chat01, chati0, chat1j)
+    class(Xt3dType) :: this !< this instance
+    integer(I4B), intent(in) :: face !< symmetric connection index
+    real(DP), intent(in) :: chat01 !< coefficient for the primary connection
+    real(DP), intent(in) :: chati0(this%nbrmax) !< coefficients for neighbors of cell 0
+    real(DP), intent(in) :: chat1j(this%nbrmax) !< coefficients for neighbors of cell 1
+
+    this%facecoef(1, face) = chat01
+    this%facecoef(2:this%nbrmax + 1, face) = chati0
+    this%facecoef(this%nbrmax + 2:, face) = chat1j
+  end subroutine save_face
+
+  !> @brief Retrieve the primary and both sets of neighbor coefficients for a face.
+  !<
+  subroutine read_face(this, face, chat01, chati0, chat1j)
+    class(Xt3dType) :: this !< this instance
+    integer(I4B), intent(in) :: face !< symmetric connection index
+    real(DP), intent(out) :: chat01 !< coefficient for the primary connection
+    real(DP), intent(out) :: chati0(this%nbrmax) !< coefficients for neighbors of cell 0
+    real(DP), intent(out) :: chat1j(this%nbrmax) !< coefficients for neighbors of cell 1
+
+    chat01 = this%facecoef(1, face)
+    chati0 = this%facecoef(2:this%nbrmax + 1, face)
+    chat1j = this%facecoef(this%nbrmax + 2:, face)
+  end subroutine read_face
+
+  !> @brief Assemble the XT3D terms, reusing unit-area coefficients when eligible.
+  !<
   subroutine xt3d_fc(this, kiter, matrix_sln, idxglo, rhs, hnew)
     ! -- modules
     use ConstantsModule, only: DONE
@@ -382,7 +445,7 @@ contains
     ! -- local
     integer(I4B) :: nodes, nja
     integer(I4B) :: n, m, ipos
-    logical :: allhc0, allhc1
+    logical(LGP) :: allhc0, allhc1, save_faces, reuse
     integer(I4B) :: nnbr0, nnbr1
     integer(I4B) :: il0, ii01, jjs01, il01, il10, ii00, ii11, ii10
     integer(I4B) :: i
@@ -400,6 +463,20 @@ contains
     !
     nodes = this%dis%nodes
     nja = this%dis%con%nja
+    save_faces = .false.
+    reuse = .false.
+    if (this%inewton /= 0 .and. this%nozee .and. .not. this%ldispersion) then
+      if (kiter == 1) then
+        this%faces_saved = .false.
+        ! Permanently confined rows already have their matrix entries saved.
+        if (.not. this%lamatsaved .or. any(this%iallpc == 0)) &
+          save_faces = this%prepare_face_cache(require_unmasked=.false.)
+      else if (kiter > 1 .and. this%faces_saved) then
+        ! A change in activity also changes the weights on adjoining faces.
+        this%faces_saved = all(this%ibound(:nodes) /= 0)
+        reuse = this%faces_saved
+      end if
+    end if
     if (this%lamatsaved) then
       do i = 1, this%dis%con%nja
         call matrix_sln%add_value_pos(idxglo(i), this%amatpc(i))
@@ -419,7 +496,7 @@ contains
       nnbr0 = this%dis%con%ia(n + 1) - this%dis%con%ia(n) - 1
       ! -- Load conductivity and connection info for cell 0.
       call this%xt3d_load(nodes, n, nnbr0, inbr0, vc0, vn0, dl0, dl0n, &
-                          ck0, allhc0)
+                          ck0, allhc0, reuse)
       ! -- Loop over active neighbors of cell 0 that have a higher
       !    cell number (taking advantage of reciprocity).
       do il0 = 1, nnbr0
@@ -432,22 +509,26 @@ contains
         nnbr1 = this%dis%con%ia(m + 1) - this%dis%con%ia(m) - 1
         ! -- Load conductivity and connection info for cell 1.
         call this%xt3d_load(nodes, m, nnbr1, inbr1, vc1, vn1, dl1, dl1n, &
-                            ck1, allhc1)
+                            ck1, allhc1, reuse)
         ! -- Set various indices.
         call this%xt3d_indices(n, m, il0, ii01, jjs01, il01, il10, &
                                ii00, ii11, ii10)
-        ! -- Compute areas.
-        if (this%inewton /= 0) then
-          ar01 = DONE
-          ar10 = DONE
+        if (reuse) then
+          call this%read_face(jjs01, chat01, chati0, chat1j)
         else
-          call this%xt3d_areas(nodes, n, m, jjs01, .false., ar01, ar10, hnew)
+          ! Compute face areas.
+          if (this%inewton /= 0) then
+            ar01 = DONE
+            ar10 = DONE
+          else
+            call this%xt3d_areas(nodes, n, m, jjs01, .false., ar01, ar10, hnew)
+          end if
+          ! Compute flux coefficients for the face between cells 0 and 1.
+          call qconds(this%nbrmax, nnbr0, inbr0, il01, vc0, vn0, dl0, dl0n, ck0, &
+                      nnbr1, inbr1, il10, vc1, vn1, dl1, dl1n, ck1, ar01, ar10, &
+                      this%vcthresh, allhc0, allhc1, chat01, chati0, chat1j)
+          if (save_faces) call this%save_face(jjs01, chat01, chati0, chat1j)
         end if
-        ! -- Compute "conductances" for interface between
-        !    cells 0 and 1.
-        call qconds(this%nbrmax, nnbr0, inbr0, il01, vc0, vn0, dl0, dl0n, ck0, &
-                    nnbr1, inbr1, il10, vc1, vn1, dl1, dl1n, ck1, ar01, ar10, &
-                    this%vcthresh, allhc0, allhc1, chat01, chati0, chat1j)
         ! -- If Newton, compute and save saturated flow, then scale
         !    conductance-like coefficients by the actual area for
         !    subsequent amat and rhs assembly.
@@ -492,6 +573,7 @@ contains
         !
       end do
     end do
+    if (save_faces) this%faces_saved = .true.
   end subroutine xt3d_fc
 
   !> @brief Formulate for permanently confined connections and save in amatpc
@@ -518,6 +600,13 @@ contains
     real(DP) :: chat01
     real(DP), dimension(this%nbrmax) :: chati0, chat1j
     !
+    this%faces_saved = .false.
+    if (this%ldispersion .and. .not. lsat .and. this%ixt3d == 1) then
+      ! FLOWJA visits every active face, including those on masked rows.
+      if (all(this%iallpc == 1)) &
+        this%faces_saved = this%prepare_face_cache(require_unmasked=.true.)
+    end if
+
     ! -- Initialize amatpc and amatpcx to zero
     do n = 1, size(this%amatpc)
       this%amatpc(n) = DZERO
@@ -559,6 +648,7 @@ contains
         call qconds(this%nbrmax, nnbr0, inbr0, il01, vc0, vn0, dl0, dl0n, ck0, &
                     nnbr1, inbr1, il10, vc1, vn1, dl1, dl1n, ck1, ar01, ar10, &
                     this%vcthresh, allhc0, allhc1, chat01, chati0, chat1j)
+        if (this%faces_saved) call this%save_face(jjs01, chat01, chati0, chat1j)
         ! -- Contribute to rows for cells 0 and 1.
         this%amatpc(ii00) = this%amatpc(ii00) - chat01
         this%amatpc(ii01) = this%amatpc(ii01) + chat01
@@ -814,7 +904,7 @@ contains
     ! -- local
     integer(I4B) :: n, ipos, m, nodes
     real(DP) :: qnm, qnbrs
-    logical :: allhc0, allhc1
+    logical(LGP) :: allhc0, allhc1, reuse
     integer(I4B) :: nnbr0, nnbr1
     integer(I4B) :: il0, ii01, jjs01, il01, il10, ii00, ii11, ii10
     integer(I4B), dimension(this%nbrmax) :: inbr0, inbr1
@@ -827,6 +917,8 @@ contains
     !
     ! -- Calculate the flow across each cell face and store in flowja
     nodes = this%dis%nodes
+    reuse = this%ldispersion .and. this%faces_saved
+    if (reuse) reuse = all(this%ibound(:nodes) /= 0)
     do n = 1, nodes
       !
       ! -- Skip if inactive.
@@ -835,7 +927,7 @@ contains
       !
       ! -- Load conductivity and connection info for cell 0.
       call this%xt3d_load(nodes, n, nnbr0, inbr0, vc0, vn0, dl0, dl0n, &
-                          ck0, allhc0)
+                          ck0, allhc0, reuse)
       !
       ! -- Loop over active neighbors of cell 0 that have a higher
       !    cell number (taking advantage of reciprocity).
@@ -848,26 +940,29 @@ contains
         !
         ! -- Load conductivity and connection info for cell 1.
         call this%xt3d_load(nodes, m, nnbr1, inbr1, vc1, vn1, dl1, dl1n, &
-                            ck1, allhc1)
+                            ck1, allhc1, reuse)
         !
         ! -- Set various indices.
         call this%xt3d_indices(n, m, il0, ii01, jjs01, il01, il10, &
                                ii00, ii11, ii10)
         !
-        ! -- Compute areas.
-        if (this%inewton /= 0) then
-          call this%xt3d_areas(nodes, n, m, jjs01, .true., ar01, ar10, hnew)
-          call this%xt3d_areas(nodes, n, m, jjs01, .false., ar01, ar10, hnew, &
-                               this%qsat(ii01))
+        if (reuse) then
+          call this%read_face(jjs01, chat01, chati0, chat1j)
         else
-          call this%xt3d_areas(nodes, n, m, jjs01, .false., ar01, ar10, hnew)
+          ! Compute face areas.
+          if (this%inewton /= 0) then
+            call this%xt3d_areas(nodes, n, m, jjs01, .true., ar01, ar10, hnew)
+            call this%xt3d_areas(nodes, n, m, jjs01, .false., ar01, ar10, hnew, &
+                                 this%qsat(ii01))
+          else
+            call this%xt3d_areas(nodes, n, m, jjs01, .false., ar01, ar10, hnew)
+          end if
+
+          ! Compute flux coefficients for the face between cells 0 and 1.
+          call qconds(this%nbrmax, nnbr0, inbr0, il01, vc0, vn0, dl0, dl0n, ck0, &
+                      nnbr1, inbr1, il10, vc1, vn1, dl1, dl1n, ck1, ar01, ar10, &
+                      this%vcthresh, allhc0, allhc1, chat01, chati0, chat1j)
         end if
-        !
-        ! -- Compute "conductances" for interface between
-        !    cells 0 and 1.
-        call qconds(this%nbrmax, nnbr0, inbr0, il01, vc0, vn0, dl0, dl0n, ck0, &
-                    nnbr1, inbr1, il10, vc1, vn1, dl1, dl1n, ck1, ar01, ar10, &
-                    this%vcthresh, allhc0, allhc1, chat01, chati0, chat1j)
         !
         ! -- Contribution to flow from primary connection.
         qnm = chat01 * (hnew(m) - hnew(n))
@@ -1006,6 +1101,7 @@ contains
       call mem_deallocate(this%idxglox)
       call mem_deallocate(this%ia_xt3d)
       call mem_deallocate(this%ja_xt3d)
+      if (associated(this%facecoef)) call mem_deallocate(this%facecoef)
       call mem_deallocate(this%rmatck)
       call mem_deallocate(this%qsat)
       call mem_deallocate(this%amatpc)
@@ -1029,8 +1125,6 @@ contains
   !> @brief Allocate scalar pointer variables
   !<
   subroutine allocate_scalars(this)
-    ! -- modules
-    use MemoryManagerModule, only: mem_allocate
     ! -- dummy
     class(Xt3dType) :: this
     !
@@ -1062,8 +1156,6 @@ contains
   !> @brief Allocate xt3d arrays
   !<
   subroutine allocate_arrays(this)
-    ! -- modules
-    use MemoryManagerModule, only: mem_allocate
     ! -- dummy
     class(Xt3dType) :: this
     ! -- local
@@ -1123,7 +1215,7 @@ contains
   !> @brief Allocate and populate iallpc array. Set lamatsaved.
   subroutine xt3d_iallpc(this)
     ! -- modules
-    use MemoryManagerModule, only: mem_allocate, mem_reallocate
+    use MemoryManagerModule, only: mem_reallocate
     ! -- dummy
     class(Xt3dType) :: this
     ! -- local
@@ -1223,11 +1315,13 @@ contains
   !> @brief Load conductivity and connection info for a cell into arrays used
   !! by XT3D
   !<
-  subroutine xt3d_load(this, nodes, n, nnbr, inbr, vc, vn, dl, dln, ck, allhc)
+  subroutine xt3d_load(this, nodes, n, nnbr, inbr, vc, vn, dl, dln, ck, allhc, &
+                       neighbors_only)
     ! -- module
     use ConstantsModule, only: DZERO, DHALF, DONE
     ! -- dummy
     class(Xt3dType) :: this
+    logical(LGP), optional, intent(in) :: neighbors_only !< load only the neighbor list when true
     logical :: allhc
     integer(I4B), intent(in) :: nodes
     integer(I4B) :: n, nnbr
@@ -1241,6 +1335,13 @@ contains
     real(DP) :: satn, satjj
     real(DP) :: cl1njj, cl2njj, dltot, ooclsum
     !
+    if (present(neighbors_only)) then
+      if (neighbors_only) then
+        call this%xt3d_load_inbr(n, nnbr, inbr)
+        return
+      end if
+    end if
+
     ! -- Set conductivity tensor for cell.
     ck = DZERO
     ck(1, 1) = this%k11(n)

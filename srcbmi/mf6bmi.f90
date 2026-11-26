@@ -66,6 +66,7 @@ contains
   !! process for that.
   !<
   function bmi_initialize() result(bmi_status) bind(C, name="initialize")
+    use Xt3dModule, only: xt3d_cache_enabled
     !DIR$ ATTRIBUTES DLLEXPORT :: bmi_initialize
     ! -- dummy variables
     integer(kind=c_int) :: bmi_status !< BMI status code
@@ -80,6 +81,7 @@ contains
     end if
     !
     ! -- initialize MODFLOW 6
+    xt3d_cache_enabled = .false.
     call Mf6Initialize()
 
     bmi_status = BMI_SUCCESS

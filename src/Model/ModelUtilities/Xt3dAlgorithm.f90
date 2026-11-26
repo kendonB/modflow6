@@ -74,20 +74,18 @@ contains
     real(DP), dimension(nnbrmx) :: chati0
     real(DP), dimension(nnbrmx) :: chat1j
     ! -- local
-    integer(I4B) :: i1
+    integer(I4B), parameter :: max_stack_nbr = 32
+    integer(I4B), parameter :: vector_components = 3
+    integer(I4B), parameter :: bd_column = vector_components + 1
+    integer(I4B), parameter :: be_column = bd_column + 1
+    real(DP) :: stackwork(be_column * max_stack_nbr)
+    real(DP), allocatable :: largework(:, :)
     integer(I4B) :: i
     real(DP) :: ahat0
     real(DP) :: ahat1
     real(DP) :: wght1
     real(DP) :: wght0
-    real(DP), dimension(nnbrmx) :: bhat0
-    real(DP), dimension(nnbrmx) :: bhat1
     real(DP) :: denom
-    !
-    ! -- Set the global cell number for cell 1, as found in the neighbor list
-    !    for cell 0.  It is assumed that cells 0 and 1 are both active, or else
-    !    this subroutine would not have been called.
-    i1 = inbr0(il01)
     !
     ! -- If area ar01 is zero (in which case ar10 is also zero, since this can
     !    only happen here in the case of Newton), then the "conductances" are
@@ -100,12 +98,13 @@ contains
       end do
       ! -- Else compute "conductances."
     else
-      ! -- Compute contributions from cell 0.
-      call abhats(nnbrmx, nnbr0, inbr0, il01, vc0, vn0, dl0, dl0n, ck0, &
-                  vcthresh, allhc0, ar01, ahat0, bhat0)
-      ! -- Compute contributions from cell 1.
-      call abhats(nnbrmx, nnbr1, inbr1, il10, vc1, vn1, dl1, dl1n, ck1, &
-                  vcthresh, allhc1, ar10, ahat1, bhat1)
+      ! Both sides use the same scratch storage in succession.
+      if (nnbrmx <= max_stack_nbr) then
+        call compute_both_sides(stackwork)
+      else
+        allocate (largework(nnbrmx, be_column))
+        call compute_both_sides(largework)
+      end if
       ! -- Compute "conductances" based on the two flux estimates.
       denom = (ahat0 + ahat1)
       if (abs(denom) > DPREC) then
@@ -116,16 +115,34 @@ contains
       wght0 = 1d0 - wght1
       chat01 = wght1 * ahat1
       do i = 1, nnbrmx
-        chati0(i) = wght0 * bhat0(i)
-        chat1j(i) = wght1 * bhat1(i)
+        chati0(i) = wght0 * chati0(i)
+        chat1j(i) = wght1 * chat1j(i)
       end do
     end if
+
+  contains
+
+    !> @brief Compute coefficients for both one-sided fluxes in shared workspace.
+    !<
+    subroutine compute_both_sides(work)
+      real(DP), intent(out) :: work(nnbrmx, be_column) !< storage for rotated vectors and their weights
+
+      call abhats(nnbrmx, nnbr0, inbr0, il01, vc0, vn0, dl0, dl0n, ck0, &
+                  vcthresh, allhc0, ar01, ahat0, chati0, &
+                  work(:, 1:vector_components), work(:, bd_column), &
+                  work(:, be_column))
+      call abhats(nnbrmx, nnbr1, inbr1, il10, vc1, vn1, dl1, dl1n, ck1, &
+                  vcthresh, allhc1, ar10, ahat1, chat1j, &
+                  work(:, 1:vector_components), work(:, bd_column), &
+                  work(:, be_column))
+    end subroutine compute_both_sides
+
   end subroutine qconds
 
   !> @brief Compute "ahat" and "bhat" coefficients for one side of an interface
   !<
   subroutine abhats(nnbrmx, nnbr, inbr, il01, vc, vn, dl0, dln, ck, &
-                    vcthresh, allhc, ar01, ahat, bhat)
+                    vcthresh, allhc, ar01, ahat, bhat, vccde, bd, be)
     ! -- dummy
     integer(I4B) :: nnbrmx
     integer(I4B) :: nnbr
@@ -141,15 +158,14 @@ contains
     real(DP) :: ar01
     real(DP) :: ahat
     real(DP), dimension(nnbrmx) :: bhat
+    real(DP), intent(out) :: vccde(nnbrmx, 3) !< connection unit vectors in local (c, d, e) coordinates
+    real(DP), intent(out) :: bd(nnbrmx) !< b weights in the local d direction
+    real(DP), intent(out) :: be(nnbrmx) !< b weights in the local e direction
     ! -- local
     logical :: iscomp
-    real(DP), dimension(nnbrmx, 3) :: vccde
     real(DP), dimension(3, 3) :: rmat
     real(DP), dimension(3) :: sigma
-    real(DP), dimension(nnbrmx) :: bd
-    real(DP), dimension(nnbrmx) :: be
-    real(DP), dimension(nnbrmx) :: betad
-    real(DP), dimension(nnbrmx) :: betae
+    real(DP) :: betad, betae
     integer(I4B) :: iml0
     integer(I4B) :: il
     real(DP) :: acd
@@ -230,15 +246,6 @@ contains
       oodet = 1d0 / determ
       alphad = (acd * aee - ace * aed) * oodet
       alphae = (ace * add - acd * ade) * oodet
-      betad = 0d0
-      betae = 0d0
-      do il = 1, nnbr
-        ! -- If this is connection (0,1) or inactive, skip.
-        if ((il == il01) .or. (inbr(il) == 0)) cycle
-        betad(il) = (bd(il) * aee - be(il) * aed) * oodet
-        betae(il) = (be(il) * add - bd(il) * ade) * oodet
-      end do
-      !
       ! -- Compute sigma coefficients.
       sigma = matmul(vn(il01, :), matmul(ck, rmat))
       !
@@ -248,8 +255,10 @@ contains
       do il = 1, nnbr
         ! -- If this is connection (0,1) or inactive, skip.
         if ((il == il01) .or. (inbr(il) == 0)) cycle
+        betad = (bd(il) * aee - be(il) * aed) * oodet
+        betae = (be(il) * add - bd(il) * ade) * oodet
         dl0il = dl0(il) + dln(il)
-        bhat(il) = (sigma(2) * betad(il) + sigma(3) * betae(il)) / dl0il
+        bhat(il) = (sigma(2) * betad + sigma(3) * betae) / dl0il
       end do
       ! -- Set the bhat for connection (0,1) to zero here, since we have been
       !    skipping it in our do loops to avoiding explicitly computing it.
@@ -413,13 +422,12 @@ contains
     real(DP) :: dsum
     real(DP) :: oodsum
     real(DP) :: fatten
-    real(DP), dimension(nnbrmx) :: omwt
     !
     ! -- Set the perpendicular direction of secondary interest.
     nde2 = 5 - nde1
     !
     ! -- Begin computing "omega" weights.
-    omwt = 0d0
+    bd = 0.0_DP
     dsum = 0d0
     vcmx = 0d0
     do il = 1, nnbr
@@ -435,8 +443,8 @@ contains
       cosang = vccde(il, 1)
       dl4wt = dsqrt(dlm * dlm + dl0(il01) * dl0(il01) &
                     - 2d0 * dlm * dl0(il01) * cosang)
-      omwt(il) = dabs(vccde(il, nde1)) * dl4wt
-      dsum = dsum + omwt(il)
+      bd(il) = dabs(vccde(il, nde1)) * dl4wt
+      dsum = dsum + bd(il)
     end do
     !
     ! -- Finish computing non-normalized "omega" weights.  [Add a tiny bit to
@@ -447,18 +455,17 @@ contains
     do il = 1, nnbr
       ! -- If this is connection (0,1) or inactive, skip.
       if ((il .eq. il01) .or. (inbr(il) .eq. 0)) cycle
-      fact = dsum - omwt(il)
-      omwt(il) = fact * dabs(vccde(il, nde1))
+      fact = dsum - bd(il)
+      bd(il) = fact * dabs(vccde(il, nde1))
     end do
     !
     ! -- Compute "b" weights.
-    bd = 0d0
     dsum = 0d0
     do il = 1, nnbr
       ! -- If this is connection (0,1) or inactive, skip.
       if ((il .eq. il01) .or. (inbr(il) .eq. 0)) cycle
-      bd(il) = omwt(il) * sign(1d0, vccde(il, nde1))
-      dsum = dsum + omwt(il) * dabs(vccde(il, nde1))
+      dsum = dsum + bd(il) * dabs(vccde(il, nde1))
+      bd(il) = bd(il) * sign(DONE, vccde(il, nde1))
     end do
     !
     oodsum = 1d0 / dsum
