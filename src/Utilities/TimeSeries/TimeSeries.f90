@@ -1,6 +1,6 @@
 module TimeSeriesModule
 
-  use KindModule, only: DP, I4B
+  use KindModule, only: DP, I4B, LGP
   use BlockParserModule, only: BlockParserType
   use ConstantsModule, only: LINELENGTH, UNDEFINED, STEPWISE, LINEAR, &
                              LINEAREND, LENTIMESERIESNAME, LENHUGELINE, &
@@ -28,6 +28,8 @@ module TimeSeriesModule
     integer(I4B), public :: iMethod = UNDEFINED
     character(len=LENTIMESERIESNAME), public :: Name = ''
     ! -- Private members
+    type(ListNodeType), pointer, private :: endpoint_node => null() !< node where the last LINEAREND search stopped
+    real(DP), private :: endpoint_time = -huge(DZERO) !< time requested by the last LINEAREND search
     real(DP), private :: sfac = DONE
     logical, public :: autoDeallocate = .true.
     type(ListType), pointer, private :: list => null()
@@ -233,18 +235,19 @@ contains
 
   !> @brief Initialize time series
   !!
-  !! Open time-series file and read options and first time-series record.
+  !! Associate the series with @p tsfile and allocate an empty record list.
   !<
   subroutine initialize_time_series(this, tsfile, name, autoDeallocate)
     ! -- dummy
-    class(TimeSeriesType), intent(inout) :: this
-    class(TimeSeriesFileType), target :: tsfile
-    character(len=*), intent(in) :: name
-    logical, intent(in), optional :: autoDeallocate
+    class(TimeSeriesType), intent(inout) :: this !< this instance
+    class(TimeSeriesFileType), target :: tsfile !< file supplying the records
+    character(len=*), intent(in) :: name !< time series name
+    logical(LGP), intent(in), optional :: autoDeallocate !< discard obsolete records
     ! -- local
     character(len=LENTIMESERIESNAME) :: tsNameTemp
     !
     ! -- Assign the time-series tsfile, name, and autoDeallocate
+    nullify (this%endpoint_node)
     this%tsfile => tsfile
     ! Store time-series name as all caps
     tsNameTemp = name
@@ -266,16 +269,20 @@ contains
   end subroutine initialize_time_series
 
   !> @brief Get surrounding records
+  !!
+  !! For LINEAREND, resume the search at the previous node for this series
+  !! when @p time is unchanged or increases. Start at the first node when
+  !! a time step is retried at an earlier time.
   !<
   subroutine get_surrounding_records(this, time, tsrecEarlier, tsrecLater)
     ! -- dummy
-    class(TimeSeriesType), intent(inout) :: this
-    real(DP), intent(in) :: time
-    type(TimeSeriesRecordType), pointer, intent(inout) :: tsrecEarlier
-    type(TimeSeriesRecordType), pointer, intent(inout) :: tsrecLater
+    class(TimeSeriesType), intent(inout) :: this !< this instance
+    real(DP), intent(in) :: time !< requested simulation time
+    type(TimeSeriesRecordType), pointer, intent(inout) :: tsrecEarlier !< record at or before @p time
+    type(TimeSeriesRecordType), pointer, intent(inout) :: tsrecLater !< record at or after @p time
     ! -- local
     real(DP) :: time0, time1
-    type(ListNodeType), pointer :: currNode => null()
+    type(ListNodeType), pointer :: currNode
     type(ListNodeType), pointer :: tsNode0 => null()
     type(ListNodeType), pointer :: tsNode1 => null()
     type(TimeSeriesRecordType), pointer :: tsr => null(), tsrec0 => null()
@@ -284,8 +291,14 @@ contains
     !
     tsrecEarlier => null()
     tsrecLater => null()
+    currNode => null()
     !
-    if (associated(this%list%firstNode)) then
+    if (this%iMethod == LINEAREND .and. associated(this%endpoint_node)) then
+      if (time >= this%endpoint_time) then
+        currNode => this%endpoint_node
+      end if
+    end if
+    if (.not. associated(currNode) .and. associated(this%list%firstNode)) then
       currNode => this%list%firstNode
     end if
     !
@@ -310,6 +323,11 @@ contains
       end if
     end do
     !
+    if (this%iMethod == LINEAREND) then
+      this%endpoint_node => currNode
+      this%endpoint_time = time
+    end if
+
     if (associated(currNode)) then
       !
       ! -- find earlier record
@@ -562,10 +580,10 @@ contains
     ! -- return
     real(DP) :: get_integrated_value
     ! -- dummy
-    class(TimeSeriesType), intent(inout) :: this
-    real(DP), intent(in) :: time0
-    real(DP), intent(in) :: time1
-    logical, intent(in) :: extendToEndOfSimulation
+    class(TimeSeriesType), intent(inout) :: this !< this instance
+    real(DP), intent(in) :: time0 !< start of the integration interval
+    real(DP), intent(in) :: time1 !< end of the integration interval
+    logical(LGP), intent(in) :: extendToEndOfSimulation !< use the last value beyond the final record
     ! -- local
     real(DP) :: area, currTime, nextTime, ratio0, ratio1, t0, t01, t1, &
                 timediff, value, value0, value1, valuediff, currVal, nextVal
@@ -683,6 +701,7 @@ contains
     if (this%autoDeallocate) then
       if (associated(tslNodePreceding)) then
         if (associated(tslNodePreceding%prevNode)) then
+          nullify (this%endpoint_node)
           call this%list%DeallocateBackward(tslNodePreceding%prevNode)
         end if
       end if
@@ -795,8 +814,9 @@ contains
   !<
   subroutine ts_da(this)
     ! -- dummy
-    class(TimeSeriesType), intent(inout) :: this
+    class(TimeSeriesType), intent(inout) :: this !< this instance
     !
+    nullify (this%endpoint_node)
     if (associated(this%list)) then
       call this%list%Clear(.true.)
       deallocate (this%list)
@@ -902,8 +922,9 @@ contains
   !<
   subroutine Reset(this)
     ! -- dummy
-    class(TimeSeriesType) :: this
+    class(TimeSeriesType) :: this !< this instance
     !
+    nullify (this%endpoint_node)
     call this%list%Reset()
   end subroutine Reset
 
@@ -911,8 +932,8 @@ contains
   !<
   subroutine InsertTsr(this, tsr)
     ! -- dummy
-    class(TimeSeriesType), intent(inout) :: this
-    type(TimeSeriesRecordType), pointer, intent(inout) :: tsr
+    class(TimeSeriesType), intent(inout) :: this !< this instance
+    type(TimeSeriesRecordType), pointer, intent(inout) :: tsr !< record to insert
     ! -- local
     double precision :: badtime, time, time0, time1
     type(TimeSeriesRecordType), pointer :: tsrEarlier, tsrLater
@@ -922,6 +943,7 @@ contains
     badtime = -9.0d30
     time0 = badtime
     time1 = badtime
+    nullify (this%endpoint_node)
     time = tsr%tsrTime
     call this%get_surrounding_nodes(time, nodeEarlier, nodeLater)
     !
@@ -1017,9 +1039,10 @@ contains
   !<
   subroutine Clear(this, destroy)
     ! -- dummy
-    class(TimeSeriesType), intent(inout) :: this
-    logical, optional, intent(in) :: destroy
+    class(TimeSeriesType), intent(inout) :: this !< this instance
+    logical(LGP), optional, intent(in) :: destroy !< also deallocate the records
     !
+    nullify (this%endpoint_node)
     call this%list%Clear(destroy)
   end subroutine Clear
 

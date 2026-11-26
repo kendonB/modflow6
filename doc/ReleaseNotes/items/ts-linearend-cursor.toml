@@ -1,0 +1,3 @@
+section = "fixes"
+subsection = "basic"
+description = "Time-step preparation is faster for long LINEAREND time series because each series remembers where its previous search ended. Simulation results are unchanged."
